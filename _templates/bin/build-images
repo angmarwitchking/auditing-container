@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build audit images.
+#   build-images                      -> the four single-language images
+#   build-images solidity+cairo move  -> just those
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+source "$HERE/lib.sh"
+IMAGE_DIR="$HERE/../image"
+
+specs=("$@")
+[ ${#specs[@]} -gt 0 ] || specs=(solidity rust cairo move)
+
+for spec in "${specs[@]}"; do
+  langs=$(normalize_langs "$spec")
+  tag=$(image_tag "$langs")
+  args=()
+  IFS=, read -ra arr <<< "$langs"
+  for l in "${arr[@]}"; do
+    args+=(--build-arg "WITH_${l^^}=1")
+  done
+  echo ">> building $tag (${langs})"
+  DOCKER_BUILDKIT=1 docker build "${args[@]}" \
+    --label "audit.langs=${langs}" -t "$tag" "$IMAGE_DIR"
+done

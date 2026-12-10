@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# One-time move of the old audit-workbench targets (Docker volume "audit-targets")
+# into the Platform/protocol layout.
+#
+#   migrate-targets scan    copy the volume to _migrate/ and write _migrate/plan.tsv
+#   (edit plan.tsv: fix platform / protocol / langs, delete rows you don't want)
+#   migrate-targets apply   run new-target --from=... for every row
+#
+# Nothing is deleted. When you're happy:  rm -rf _migrate && docker volume rm audit-targets
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+source "$HERE/lib.sh"
+ROOT=$(cd "$HERE/../.." && pwd)
+STAGE="$ROOT/_migrate"
+PLAN="$STAGE/plan.tsv"
+VOLUME=${VOLUME:-audit-targets}
+
+circle_repo() {
+  case "${1,,}" in *cctp*|*gateway-contracts*|stablecoin-*) return 0 ;; *) return 1 ;; esac
+}
+
+guess_platform() {
+  case "${1,,}" in
+    *arc*|*circle*|*cctp*|*ripio*|*gateway-contracts*|stablecoin-*) echo HackerOne ;;
+    *base*|*debridge*|*hyperlane*|*origin*)        echo ImmuneFi ;;
+    *) echo "?" ;;
+  esac
+}
+
+guess_langs() {   # by build files, ignoring vendored deps
+  local d=$1 found=()
+  has() { find "$d" -maxdepth 4 \( -name node_modules -o -name lib -o -name target -o -name .git \) -prune -o -name "$1" -print -quit | grep -q .; }
+  { has foundry.toml || has 'hardhat.config.*'; } && found+=(solidity)
+  has Cargo.toml  && found+=(rust)
+  has Scarb.toml  && found+=(cairo)
+  has Move.toml   && found+=(move)
+  [ ${#found[@]} -gt 0 ] && (IFS=,; echo "${found[*]}") || echo "?"
+}
+
+case "${1:-}" in
+  scan)
+    [ ! -e "$STAGE" ] || die "$STAGE already exists — remove it to rescan"
+    mkdir -p "$STAGE/repos"
+    echo ">> copying volume '$VOLUME' -> $STAGE/repos"
+    docker run --rm -v "$VOLUME":/src:ro -v "$STAGE/repos":/dst alpine \
+      sh -c "cp -a /src/. /dst/ && chown -R $(id -u):$(id -g) /dst"
+    printf 'old_dir\tplatform\tprotocol\tlangs\tremote\n' > "$PLAN"
+    for d in "$STAGE"/repos/*/; do
+      name=$(basename "$d")
+      [ -d "$d/.git" ] || { echo "   skip $name (not a git clone)"; continue; }
+      remote=$(git -C "$d" remote get-url origin 2>/dev/null || echo "(none)")
+      printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$(guess_platform "$name")" \
+        "$(circle_repo "$name" && echo circle/)$(echo "$name" | tr '[:upper:]' '[:lower:]')" "$(guess_langs "$d")" "$remote" >> "$PLAN"
+    done
+    column -t -s $'\t' "$PLAN" 2>/dev/null || cat "$PLAN"
+    echo; echo ">> edit $PLAN (no '?' left), then: migrate-targets apply"
+    ;;
+  apply)
+    [ -f "$PLAN" ] || die "run 'migrate-targets scan' first"
+    ! tail -n +2 "$PLAN" | cut -f2-4 | grep -q '?' || die "plan.tsv still has '?' entries"
+    tail -n +2 "$PLAN" | while IFS=$'\t' read -r old platform protocol langs _; do
+      [ -n "$old" ] || continue
+      echo; echo "== $old -> $platform/$protocol ($langs)"
+      if [ -e "$ROOT/$platform/$protocol" ]; then echo "   exists, skipping"; continue; fi
+      "$HERE/new-target" "$platform" "$protocol" "$langs" "--from=$STAGE/repos/$old" </dev/null
+    done
+    echo; echo ">> done. Check the targets, then: rm -rf \"$STAGE\" && docker volume rm $VOLUME"
+    ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
+esac

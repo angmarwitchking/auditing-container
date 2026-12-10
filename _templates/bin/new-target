@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Scaffold a new audit target.
+#
+#   new-target <Platform> <protocol> <langs> <git-url> [ref]
+#   new-target <Platform> <protocol> <langs> --from=<existing-clone-dir>
+#
+#   Programs with several repos: use program/repo as the protocol, e.g.
+#   new-target HackerOne circle/aptos-cctp move https://github.com/circlefin/aptos-cctp
+#   -> HackerOne/circle/aptos-cctp/ (own devcontainer) + HackerOne/circle/NOTES.md (program-wide)
+#
+#   new-target ImmuneFi base solidity https://github.com/base/contracts
+#   new-target HackerOne circle-cctp-starknet solidity+cairo https://github.com/... v2.1.0
+#
+# Creates:
+#   Web3-Bounties/<Platform>/<protocol>/
+#     .devcontainer/devcontainer.json   (image + extensions for <langs>, memory-capped)
+#     repo/                             (the clone — never edited by this script)
+#     notes/README.md                   (platform, url, commit, date)
+#     poc/
+# and appends a row to Web3-Bounties/TARGETS.md.
+#
+# Env: MEM=6g (container RAM cap)   NO_DOCKER=1 (skip image check/build)
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+source "$HERE/lib.sh"
+ROOT=$(cd "$HERE/../.." && pwd)          # .../Web3-Bounties
+MEM=${MEM:-6g}
+
+[ $# -ge 4 ] || { sed -n '2,20p' "$0"; exit 1; }
+platform=$1 protocol=$2 langs=$(normalize_langs "$3") url=$4 ref=${5:-}
+tag=$(image_tag "$langs")
+
+[[ "$protocol" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]] \
+  || die "protocol: name or program/repo (letters, digits, . _ -)"
+
+# Reuse an existing platform folder if only the case differs (Immunefi vs ImmuneFi)
+for d in "$ROOT"/*/; do
+  name=$(basename "$d")
+  if [ "${name,,}" = "${platform,,}" ]; then platform=$name; break; fi
+done
+[ -d "$ROOT/$platform" ] || echo ">> new platform folder: $platform"
+
+dir="$ROOT/$platform/$protocol"
+[ ! -e "$dir" ] || die "$dir already exists"
+
+# ---- image ------------------------------------------------------------------
+if [ "${NO_DOCKER:-0}" != 1 ]; then
+  docker image inspect "$tag" >/dev/null 2>&1 || "$HERE/build-images" "$langs"
+fi
+
+# ---- clone ------------------------------------------------------------------
+mkdir -p "$dir"/{.devcontainer,notes,poc}
+trap 'echo "failed — cleaning up $dir"; rm -rf "$dir"' ERR
+if [[ "$url" == --from=* ]]; then
+  src=${url#--from=}
+  [ -d "$src/.git" ] || die "$src is not a git clone"
+  cp -a "$src" "$dir/repo"                    # copy, never move: source stays intact
+  url=$(git -C "$dir/repo" remote get-url origin 2>/dev/null || echo "(local)")
+else
+  git clone --recurse-submodules "$url" "$dir/repo"
+fi
+if [ -n "$ref" ]; then
+  git -C "$dir/repo" checkout --quiet "$ref"
+  git -C "$dir/repo" submodule update --init --recursive --quiet
+fi
+commit=$(git -C "$dir/repo" rev-parse HEAD)
+
+# ---- devcontainer.json ------------------------------------------------------
+exts=() lang_settings=""
+IFS=, read -ra arr <<< "$langs"
+for l in "${arr[@]}"; do
+  case "$l" in
+    solidity)
+      exts+=('"AckeeBlockchain.tools-for-solidity"' '"tintinweb.solidity-visual-auditor"') ;;
+    rust)
+      exts+=('"rust-lang.rust-analyzer"')
+      # Off by default: these execute repo code (build.rs / proc macros) and eat RAM.
+      # Flip procMacro on per target if macro-heavy code (Anchor, near-sdk) is unreadable.
+      lang_settings+='        "rust-analyzer.checkOnSave": false,
+        "rust-analyzer.cargo.buildScripts.enable": false,
+        "rust-analyzer.procMacro.enable": false,
+'
+      if [ -f "$dir/repo/Cargo.toml" ]; then
+        lang_settings+='        "rust-analyzer.linkedProjects": ["repo/Cargo.toml"],
+'
+      fi ;;
+    cairo) exts+=('"starkware.cairo1"') ;;
+    move)  exts+=('"aptoslabs.move-analyzer"') ;;
+  esac
+done
+ext_json=$(IFS=,; echo "${exts[*]}" | sed 's/,/,\n        /g')
+
+cat > "$dir/.devcontainer/devcontainer.json" <<EOF
+{
+  "name": "${platform} / ${protocol}",
+  "image": "${tag}",
+
+  // Only this protocol folder is mounted — the language servers never see other targets.
+  "workspaceMount": "source=\${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+
+  // Hard RAM cap: a runaway compile gets killed inside the container, not the VM.
+  "runArgs": ["--memory=${MEM}", "--memory-swap=${MEM}", "--pids-limit=4096"],
+
+  "remoteUser": "vscode",
+  "shutdownAction": "stopContainer",
+  "postStartCommand": "if command -v fix-wake.sh >/dev/null; then fix-wake.sh; fi",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        ${ext_json}
+      ],
+      "settings": {
+${lang_settings}        "editor.formatOnSave": false,
+        "extensions.autoUpdate": false,
+        "git.openRepositoryInParentFolders": "always",
+        "files.watcherExclude": {
+          "**/node_modules/**": true, "**/lib/**": true, "**/out/**": true,
+          "**/cache/**": true, "**/target/**": true, "**/.git/objects/**": true
+        },
+        "search.exclude": { "**/node_modules": true, "**/target": true, "**/out": true }
+      }
+    }
+  }
+}
+EOF
+
+# Program-wide notes for multi-repo programs (cross-repo flows, shared scope)
+if [[ "$protocol" == */* ]]; then
+  prog_notes="$ROOT/$platform/${protocol%%/*}/NOTES.md"
+  [ -f "$prog_notes" ] || cat > "$prog_notes" <<EON
+# ${protocol%%/*} (${platform}) — program notes
+
+- Program / scope link:
+- Repos: see TARGETS.md
+
+## Cross-repo flows
+
+## Leads
+EON
+fi
+
+# ---- notes + index ----------------------------------------------------------
+cat > "$dir/notes/README.md" <<EOF
+# ${protocol} (${platform})
+
+- Repo: ${url}
+- Commit: \`${commit}\`${ref:+ (ref: \`${ref}\`)}
+- Languages: ${langs}
+- Started: $(date +%Y-%m-%d)
+- Program / scope link:
+- In scope:
+- Out of scope:
+
+## Leads
+
+## Closed leads
+EOF
+
+index="$ROOT/TARGETS.md"
+if [ ! -f "$index" ]; then
+  printf '| Started | Platform | Protocol | Langs | Commit | Repo |\n|---|---|---|---|---|---|\n' > "$index"
+fi
+printf '| %s | %s | %s | %s | `%s` | %s |\n' \
+  "$(date +%Y-%m-%d)" "$platform" "$protocol" "$langs" "${commit:0:10}" "$url" >> "$index"
+
+trap - ERR
+cat <<EOF
+
+>> ready: $dir
+   image:  $tag   (RAM cap $MEM)
+   commit: ${commit:0:10}
+
+   Open it:  code "$dir"   ->  "Reopen in Container"
+   Then install deps inside the container (pnpm i / forge install / cargo check ...).
+EOF
